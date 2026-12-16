@@ -72,5 +72,5 @@ def main(URL):
             browser.close()
 
 if __name__ == "__main__":
-    for target in [ITAKA_URL, "https://www.urlop.pl/all-inclusive/?filtr=transport:samolot-lub-autokar;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;wyzywienie:all-inclusive"]:
+    for target in [ITAKA_URL, "https://www.urlop.pl/all-inclusive/?filtr=typ:wypoczynek;transport:samolot;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;bagaz-w-cenie:tak;transfer-w-cenie:tak;wyzywienie:all-inclusive;cena:1,16000"]:
         main(target)
