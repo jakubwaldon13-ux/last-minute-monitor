@@ -1,0 +1,74 @@
+"""Read-only public search page diagnostic; no booking or publication of offer data."""
+import json, re, urllib.request, urllib.robotparser
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, parse_qsl
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+
+URL = "https://www.itaka.pl/all-inclusive/?departuresByPlane=WAW%2CKTW%2CWRO%2CPOZ%2CGDN%2CKRK%2CWMI%2CBER%2CPRG&destinations=dominikana%2Cwyspy-kanaryjskie%2Cwyspy-zielonego-przyladka%2Cwyspy-swietego-tomasza-i-ksiazeca&dateFrom=26.12.2026&dateTo=13.01.2027&adults%5B0%5D=2&durationMin=15"
+UA = "LastMinuteMonitor/0.1 (personal read-only diagnostic)"
+
+def report(**data):
+    print(json.dumps({"checked_utc": datetime.now(timezone.utc).isoformat(), **data}, ensure_ascii=False))
+
+def main():
+    parts = urlsplit(URL)
+    try:
+        req = urllib.request.Request("https://www.itaka.pl/robots.txt", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            rules = response.read(100000).decode("utf-8", "replace")
+        parser = urllib.robotparser.RobotFileParser()
+        parser.parse(rules.splitlines())
+        if not parser.can_fetch(UA, URL):
+            report(status="robots_disallowed")
+            return
+    except Exception as exc:
+        report(status="robots_unverified", error_type=type(exc).__name__)
+        return
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(locale="pl-PL", user_agent=UA)
+            response = page.goto(URL, wait_until="domcontentloaded", timeout=35000)
+            code = response.status if response else None
+            if code is None or code >= 400:
+                report(status="http_error", http_status=code)
+                return
+            for label in ["Odrzuć wszystkie", "Odrzuć", "Tylko niezbędne"]:
+                button = page.get_by_role("button", name=label, exact=True)
+                if button.count() and button.first.is_visible():
+                    button.first.click(timeout=2000)
+                    break
+            try:
+                page.wait_for_function(r"/\d[\d\s,.]*\s*(zł|PLN)/i.test(document.body.innerText)", timeout=15000)
+            except PWTimeout:
+                pass
+            body = page.locator("body").inner_text(timeout=5000)
+            if re.search(r"captcha|access denied|verify you are human|potwierdź, że jesteś człowiekiem|403 forbidden", body, re.I):
+                report(status="access_challenge", http_status=code)
+                return
+            current = urlsplit(page.url)
+            wanted = dict(parse_qsl(parts.query))
+            actual = dict(parse_qsl(current.query))
+            preserved = current.netloc == parts.netloc and current.path.rstrip("/") == parts.path.rstrip("/") and all(actual.get(k) == v for k,v in wanted.items())
+            stats = page.evaluate(r"""() => {
+                const found = new Set();
+                for (const a of document.querySelectorAll('a[href]')) {
+                    const path = new URL(a.href, location.href).pathname;
+                    if (!/\/wczasy\/.+,.+/i.test(path) || !a.getClientRects().length) continue;
+                    let el = a;
+                    for (let i=0; el && i<6; i++, el=el.parentElement) {
+                        const t = el.innerText || '';
+                        if (t.length > 1500) break;
+                        if (/\d[\d\s,.]*\s*(zł|PLN)/i.test(t)) {found.add(path); break;}
+                    }
+                }
+                return {priced_hotel_links: found.size};
+            }""")
+            report(status="candidate_results" if preserved and stats["priced_hotel_links"] else "no_confirmed_results", http_status=code, filters_preserved=preserved, **stats)
+        except Exception as exc:
+            report(status="browser_error", error_type=type(exc).__name__)
+        finally:
+            browser.close()
+
+if __name__ == "__main__":
+    main()
