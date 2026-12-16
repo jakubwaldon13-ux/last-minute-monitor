@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, parse_qsl
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 ITAKA_URL = "https://www.itaka.pl/all-inclusive/?departuresByPlane=WAW%2CKTW%2CWRO%2CPOZ%2CGDN%2CKRK%2CWMI%2CBER%2CPRG&destinations=dominikana%2Cwyspy-kanaryjskie%2Cwyspy-zielonego-przyladka%2Cwyspy-swietego-tomasza-i-ksiazeca&dateFrom=26.12.2026&dateTo=13.01.2027&adults%5B0%5D=2&durationMin=15"
+TUI_URL = "https://www.tui.pl/wypoczynek/wyniki-wyszukiwania-samolot?q=%3Aprice%3AbyPlane%3AT%3Aa%3AKTW%3Aa%3AKRK%3Aa%3AWAW%3AdF%3A13%3AdT%3A17%3AstartDate%3A27.12.2026%3AendDate%3A30.12.2026%3ActAdult%3A2%3ActChild%3A0%3Aroom%3A2%3Ac%3APOP%3Ac%3APUJ%3Ac%3ARMF%3Ac%3ADPS%3Ac%3AMBA%3Ac%3AMLE%3Ac%3AMRU%3Ac%3ACUN%3Ac%3AME%3Ac%3APRI%3Ac%3ASEZ%3Ac%3ASIN%3Ac%3ABKK%3Ac%3AKBV%3Ac%3AHKT%3Ac%3ADAD%3Ac%3ASGN%3Ac%3AVN%3Ac%3ALPA%3Ac%3AZNZ%3Aboard%3AGT06-AI%2520GT06-XX%2520GT06-AIP%3AminHotelCategory%3AdefaultHotelCategory%3AtripAdvisorRating%3AdefaultTripAdvisorRating%3Abeach_distance%3AdefaultBeachDistance%3AflightDuration%3AdefaultFlightDuration%3AtripType%3AWS&fullPrice=false"
 UA = "LastMinuteMonitor/0.1 (personal read-only diagnostic)"
 
 def report(**data):
@@ -55,7 +56,7 @@ def main(URL):
                 const found = new Set();
                 for (const a of document.querySelectorAll('a[href]')) {
                     const path = new URL(a.href, location.href).pathname;
-                    if (!/\/(?:wczasy|hotel|hotele|oferta|wycieczki)\//i.test(path) || !a.getClientRects().length) continue;
+                    if (!/\/(?:wczasy|hotel|hotele|oferta|wycieczki|wypoczynek)\//i.test(path) || !a.getClientRects().length) continue;
                     let el = a;
                     for (let i=0; el && i<6; i++, el=el.parentElement) {
                         const t = el.innerText || '';
@@ -72,5 +73,5 @@ def main(URL):
             browser.close()
 
 if __name__ == "__main__":
-    for target in [ITAKA_URL, "https://www.urlop.pl/all-inclusive/?filtr=typ:wypoczynek;transport:samolot;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;bagaz-w-cenie:tak;transfer-w-cenie:tak;wyzywienie:all-inclusive;cena:1,16000"]:
+    for target in [ITAKA_URL, "https://www.urlop.pl/all-inclusive/?filtr=typ:wypoczynek;transport:samolot;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;bagaz-w-cenie:tak;transfer-w-cenie:tak;wyzywienie:all-inclusive;cena:1,16000", TUI_URL]:
         main(target)
