@@ -4,16 +4,17 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qsl
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-URL = "https://www.itaka.pl/all-inclusive/?departuresByPlane=WAW%2CKTW%2CWRO%2CPOZ%2CGDN%2CKRK%2CWMI%2CBER%2CPRG&destinations=dominikana%2Cwyspy-kanaryjskie%2Cwyspy-zielonego-przyladka%2Cwyspy-swietego-tomasza-i-ksiazeca&dateFrom=26.12.2026&dateTo=13.01.2027&adults%5B0%5D=2&durationMin=15"
+ITAKA_URL = "https://www.itaka.pl/all-inclusive/?departuresByPlane=WAW%2CKTW%2CWRO%2CPOZ%2CGDN%2CKRK%2CWMI%2CBER%2CPRG&destinations=dominikana%2Cwyspy-kanaryjskie%2Cwyspy-zielonego-przyladka%2Cwyspy-swietego-tomasza-i-ksiazeca&dateFrom=26.12.2026&dateTo=13.01.2027&adults%5B0%5D=2&durationMin=15"
 UA = "LastMinuteMonitor/0.1 (personal read-only diagnostic)"
 
 def report(**data):
     print(json.dumps({"checked_utc": datetime.now(timezone.utc).isoformat(), **data}, ensure_ascii=False))
 
-def main():
+def main(URL):
     parts = urlsplit(URL)
+    print(json.dumps({"site": parts.netloc}, ensure_ascii=False))
     try:
-        req = urllib.request.Request("https://www.itaka.pl/robots.txt", headers={"User-Agent": UA})
+        req = urllib.request.Request(parts.scheme + "://" + parts.netloc + "/robots.txt", headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=15) as response:
             rules = response.read(100000).decode("utf-8", "replace")
         parser = urllib.robotparser.RobotFileParser()
@@ -54,7 +55,7 @@ def main():
                 const found = new Set();
                 for (const a of document.querySelectorAll('a[href]')) {
                     const path = new URL(a.href, location.href).pathname;
-                    if (!/\/wczasy\/.+,.+/i.test(path) || !a.getClientRects().length) continue;
+                    if (!/\/(?:wczasy|hotel|hotele|oferta|wycieczki)\//i.test(path) || !a.getClientRects().length) continue;
                     let el = a;
                     for (let i=0; el && i<6; i++, el=el.parentElement) {
                         const t = el.innerText || '';
@@ -71,4 +72,5 @@ def main():
             browser.close()
 
 if __name__ == "__main__":
-    main()
+    for target in [ITAKA_URL, "https://www.urlop.pl/all-inclusive/?filtr=transport:samolot-lub-autokar;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;wyzywienie:all-inclusive"]:
+        main(target)
