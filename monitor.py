@@ -1,0 +1,187 @@
+"""Conservative parser for visible, public travel search results.
+
+No hidden APIs, login, CAPTCHA handling, checkout, or publication of raw page text.
+Only test pages permitted by robots and applicable terms. Public CI logs contain
+aggregate diagnostics, not names, URLs, dates of birth, or full offer snapshots.
+"""
+import hashlib
+import json
+import re
+import sys
+import time
+from collections import Counter
+from datetime import datetime, date, timezone
+from decimal import Decimal
+from urllib.parse import urlsplit, parse_qsl
+import urllib.request
+import urllib.robotparser
+
+from probe import ITAKA_URL, TUI_URL, BEST_REISEN_URL, WAKACJE_URL, ANEX_URL, RAINBOW_URL
+
+UA = "LastMinuteMonitor/0.2 (personal read-only diagnostic)"
+URL0 = "https://www.urlop.pl/all-inclusive/?filtr=typ:wypoczynek;transport:samolot;miasto:warszawa,warszawa-modlin,krakow,katowice,rzeszow,radom,lodz,lublin;od:27.12.2026;do:14.01.2027;dlugosc:14,18;bagaz-w-cenie:tak;transfer-w-cenie:tak;wyzywienie:all-inclusive;cena:1,16000"
+SITES = {
+    "itaka": (ITAKA_URL, "a[href*='/wczasy/'], a[href*='/hotel/']", "pending_terms_review"),
+    "tui": (TUI_URL, "a[href*='/wypoczynek/'], a[href*='/hotel/']", None),
+    "best_reisen": (BEST_REISEN_URL, "a[href*='/wczasy/'], a[href*='/hotel/'], a[href*='/oferta/'], a[href*='/wycieczki/']", None),
+    "urlop": (URL0, "a[href*='/wczasy/'], a[href*='/hotel/'], a[href*='/hotele/'], a[href*='/oferta/']", None),
+    "wakacje": (WAKACJE_URL, "", "terms_restricted_use_comparison_provider"),
+    "anex": (ANEX_URL, "a[href*='/hotel/'], a[href*='/hotels/'], a[href*='/tour/']", "pending_terms_review"),
+    "rainbow": (RAINBOW_URL, "", "robots_disallowed_use_comparison_provider"),
+}
+PRICE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d{3,6})(?:[,.](\d{2}))?\s*(?:zł|PLN)\b", re.I)
+DATE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})\b")
+AIRPORT = re.compile(r"\b(KTW|KRK|WAW|WMI|RDO|LCJ|RZE|LUZ|Katowice|Kraków|Warszawa(?:[- ](?:Modlin|Radom))?|Łódź|Rzeszów|Lublin|Radom)\b", re.I)
+AI = re.compile(r"\b(?:ultra\s+)?all[ -]inclusive\b", re.I)
+PERSON = re.compile(r"(?:/\s*os\.?|za\s+osobę|od\s+osoby|na\s+osobę|cena\s+za\s+osobę)", re.I)
+TOTAL = re.compile(r"(?:za\s+(?:2|4|dwie|cztery)\s+osob|za\s+wszystkich|cena\s+łączna|całkowita\s+cena)", re.I)
+EMPTY = re.compile(r"nie znaleziono (?:żadnych )?ofert|brak ofert spełniających|brak wyników wyszukiwania", re.I)
+CHALLENGE = re.compile(r"captcha|access denied|verify you are human|potwierdź, że jesteś człowiekiem|403 forbidden", re.I)
+
+def filters_preserved(original, current, extra_keys=()):
+    a, b = urlsplit(original), urlsplit(current)
+    if a.scheme != b.scheme or a.netloc != b.netloc or a.path.rstrip("/") != b.path.rstrip("/"):
+        return False
+    wanted = Counter(parse_qsl(a.query, keep_blank_values=True))
+    actual = Counter((k,v) for k,v in parse_qsl(b.query, keep_blank_values=True) if k not in extra_keys)
+    wanted = Counter((k,v) for k,v in wanted.elements() if k not in extra_keys)
+    return wanted == actual
+
+def day(s):
+    try:
+        if "-" in s: return date.fromisoformat(s)
+        d,m,y = map(int,re.split(r"[./]",s))
+        return date(y,m,d)
+    except ValueError:
+        return None
+
+def parse_candidate(row, site):
+    text = row.get("text","")
+    name = row.get("name","").strip()
+    url = row.get("href","")
+    if not name or len(name)>160 or not url:
+        return None
+    # Reject navigation, giant page containers, and ambiguous prices.
+    prices = {int(Decimal(m.group(1).replace(" ","").replace("\u00a0","").replace("\u202f","") + "." + (m.group(2) or "00"))*100) for m in PRICE.finditer(text)}
+    if len(prices)!=1:
+        return None
+    amount = prices.pop()
+    p, t = bool(PERSON.search(text)), bool(TOTAL.search(text))
+    unit = "person" if p and not t else "party" if t and not p else "unknown"
+    dates = list(dict.fromkeys(d for s in DATE.findall(text) if (d:=day(s))))
+    airports = list(dict.fromkeys(a.casefold() for a in AIRPORT.findall(text)))
+    full = len(dates)==2 and len(airports)==1 and unit!="unknown" and bool(AI.search(text))
+    if full:
+        start,end=sorted(dates)
+        full = date(2026,12,27)<=start and end<=date(2027,1,13) and 13<=(end-start).days+1<=20
+    # Stable identity only for sufficiently specified variants; never infer missing dates.
+    key = hashlib.sha256(json.dumps([site,url,name, [d.isoformat() for d in dates],airports,unit,bool(AI.search(text))],ensure_ascii=False).encode()).hexdigest()
+    return {"key":key,"price_grosz":amount,"unit":unit,"complete_fields":bool(full),"name":name,"url":url}
+
+def compare(previous, current, complete=False):
+    """Do not declare disappeared offers when either observation was partial."""
+    prev={x["key"]:x["price_grosz"] for x in previous if x.get("complete_fields")}
+    cur={x["key"]:x["price_grosz"] for x in current if x.get("complete_fields")}
+    common=prev.keys()&cur.keys()
+    return {"price_down":sum(cur[k]<prev[k] for k in common),"price_up":sum(cur[k]>prev[k] for k in common),
+            "first_seen":len(cur.keys()-prev.keys()),"missing_confirmed":len(prev.keys()-cur.keys()) if complete else None}
+
+JS = r"""(selector) => {
+  const price = /\d[\d\s,.]*\s*(zł|PLN)/i;
+  const rows = [];
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const anchors = [...document.querySelectorAll(selector), ...document.querySelectorAll('article a[href], [data-testid*="hotel" i] a[href], [class*="offer-card" i] a[href], [class*="hotel-card" i] a[href]')];
+  for (const a of new Set(anchors)) {
+    if (!visible(a)) continue;
+    const url = new URL(a.href, location.href);
+    if (url.origin !== location.origin || url.pathname === location.pathname ||
+        /(?:rezerwacja|booking|checkout|login|koszyk)/i.test(url.pathname)) continue;
+    for (let el=a, i=0; el && i<7; i++, el=el.parentElement) {
+      const t=el.innerText||'';
+      if (t.length>1200) break;
+      if (!price.test(t)) continue;
+      const head=el.querySelector('h2,h3,h4,[data-testid*="hotel-name" i],[class*="hotel-name" i]');
+      const name=(head?.innerText || a.innerText || a.getAttribute('aria-label') || '').trim();
+      if (!name || name.length>160 || price.test(name)) continue;
+      rows.push({href:url.href,name,text:t}); break;
+    }
+  }
+  return rows.slice(0,100);
+}"""
+
+def robots(url):
+    p=urlsplit(url)
+    try:
+        req=urllib.request.Request(p.scheme+"://"+p.netloc+"/robots.txt",headers={"User-Agent":UA})
+        with urllib.request.urlopen(req,timeout=10) as r:
+            raw=r.read(100000).decode("utf-8","replace")
+        parser=urllib.robotparser.RobotFileParser()
+        parser.parse(raw.splitlines())
+        return parser.can_fetch(UA,url)
+    except Exception:
+        return None
+
+def test_site(browser, site, config):
+    url, selector, stop = config
+    if stop: return {"site":site,"status":stop}
+    allowed=robots(url)
+    if allowed is not True: return {"site":site,"status":"robots_disallowed" if allowed is False else "robots_unverified"}
+    page=browser.new_page(locale="pl-PL",user_agent=UA)
+    try:
+        response=page.goto(url,wait_until="domcontentloaded",timeout=35000)
+        status=response.status if response else None
+        if status is None or status>=400: return {"site":site,"status":"http_error","http":status}
+        for label in ["Odrzuć wszystkie","Odrzuć","Tylko niezbędne"]:
+            button=page.get_by_role("button",name=label,exact=True)
+            if button.count() and button.first.is_visible():
+                button.first.click(timeout=2000);break
+        # Wait for actual cards and stable candidate set, not just a price anywhere.
+        old=None; stable=0; rows=[]; explicit_empty=False
+        for _ in range(10):
+            body=page.locator("body").inner_text(timeout=5000)
+            if CHALLENGE.search(body): return {"site":site,"status":"access_challenge"}
+            explicit_empty=bool(EMPTY.search(body))
+            rows=page.evaluate(JS,selector)
+            sig=tuple(sorted((r["href"],r["name"],r["text"]) for r in rows))
+            stable=stable+1 if sig==old and rows else 0
+            old=sig
+            if stable>=2 or explicit_empty: break
+            page.wait_for_timeout(2000)
+        preserved=filters_preserved(url,page.url)
+        candidates={}
+        for row in rows:
+            x=parse_candidate(row,site)
+            if x:candidates[x["key"]]=x
+        # No raw offer content in public logs. Candidate facts not confirmed as bookable.
+        counts=Counter(x["unit"] for x in candidates.values())
+        return {"site":site,"status":("filters_changed" if not preserved else "explicit_empty_unverified" if explicit_empty and not rows else "partial_candidates" if candidates else "unresolved"),
+                "http":status,"filters_preserved":preserved,"stable":stable>=2,"visible_candidates":len(rows),"unique_price_candidates":len(candidates),"complete_field_candidates":sum(x["complete_fields"] for x in candidates.values()),"price_units":dict(counts),"coverage":"first_page_only","can_compare_full_inventory":False}
+    except Exception as exc:
+        return {"site":site,"status":"browser_error","error_type":type(exc).__name__}
+    finally: page.close()
+
+def self_test():
+    assert filters_preserved("https://x.test/a?x=1&x=2&z=", "https://x.test/a?x=2&z=&x=1")
+    assert not filters_preserved("https://x.test/a?x=1&x=1","https://x.test/a?x=1")
+    assert not filters_preserved("https://x.test/a?x=1","https://x.test/a?x=1&x=2")
+    row={"name":"Test Hotel","href":"https://example.test/hotel/a","text":"Test Hotel 29.12.2026 – 12.01.2027 KTW All Inclusive 4 320 zł/os."}
+    a=parse_candidate(row,"test")
+    assert a and a["price_grosz"]==432000 and a["complete_fields"] and a["unit"]=="person"
+    b=parse_candidate({**row,"text":row["text"].replace("4 320","4 100")},"test")
+    assert a["key"]==b["key"] and compare([a],[b])["price_down"]==1
+    assert compare([a],[])["missing_confirmed"] is None
+    assert parse_candidate({**row,"text":row["text"]+" 5 000 zł"},"test") is None
+    assert not parse_candidate({**row,"text":row["text"].replace("/os.","")},"test")["complete_fields"]
+    print("SELF_TEST_OK")
+
+if __name__=="__main__":
+    self_test()
+    if "--self-test" not in sys.argv:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            b=p.chromium.launch(headless=True)
+            try:
+                for site, config in SITES.items():
+                    result=test_site(b,site,config)
+                    print("MONITOR_RESULT "+json.dumps({"time":datetime.now(timezone.utc).isoformat(),**result},ensure_ascii=False),flush=True)
+            finally: b.close()
