@@ -24,7 +24,7 @@ SITES = {
     "itaka": (ITAKA_URL, "a[href*='/wczasy/'], a[href*='/hotel/']", "pending_terms_review"),
     "tui": (TUI_URL, "a[href*='/wypoczynek/'], a[href*='/hotel/']", None),
     "best_reisen": (BEST_REISEN_URL, "a[href*='/wczasy/'], a[href*='/hotel/'], a[href*='/oferta/'], a[href*='/wycieczki/']", None),
-    "urlop": (URL0, "a[href*='/wczasy/'], a[href*='/hotel/'], a[href*='/hotele/'], a[href*='/oferta/']", None),
+    "urlop": (URL0, "a[href*='/wakacje/'], a[href*='/wczasy/'], a[href*='/hotel/'], a[href*='/hotele/'], a[href*='/oferta/']", None),
     "wakacje": (WAKACJE_URL, "", "terms_restricted_use_comparison_provider"),
     "anex": (ANEX_URL, "a[href*='/hotel/'], a[href*='/hotels/'], a[href*='/tour/']", "pending_terms_review"),
     "rainbow": (RAINBOW_URL, "", "robots_disallowed_use_comparison_provider"),
@@ -55,6 +55,27 @@ def day(s):
     except ValueError:
         return None
 
+
+# Urlop.pl listing dates omit the first year. Resolve it from the explicit
+# end year and the actual calendar rollover, never from the runner clock.
+SHORT_RANGE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?\s*[-–—]\s*(\d{1,2})[./](\d{1,2})[./](\d{4})(?!\d)")
+PARTY_COUNT = re.compile(r"za\s+(2|4|dwie|cztery)\s+osob",re.I)
+def listed_dates(text):
+    match=SHORT_RANGE.search(text)
+    if match:
+        d1,m1,y1,d2,m2,y2=match.groups()
+        try:
+            end=date(int(y2),int(m2),int(d2))
+            year=int(y1) if y1 else end.year-int((int(m1),int(d1))>(end.month,end.day))
+            start=date(year,int(m1),int(d1))
+            if start<=end: return [start,end]
+        except ValueError: pass
+    return list(dict.fromkeys(d for s in DATE.findall(text) if (d:=day(s))))
+
+def party_count(text):
+    values={ {"2":2,"dwie":2,"4":4,"cztery":4}[m.casefold()] for m in PARTY_COUNT.findall(text) }
+    return next(iter(values)) if len(values)==1 else None
+
 def parse_candidate(row, site):
     text = row.get("text","")
     name = row.get("name","").strip()
@@ -68,15 +89,17 @@ def parse_candidate(row, site):
     amount = prices.pop()
     p, t = bool(PERSON.search(text)), bool(TOTAL.search(text))
     unit = "person" if p and not t else "party" if t and not p else "unknown"
-    dates = list(dict.fromkeys(d for s in DATE.findall(text) if (d:=day(s))))
+    dates = listed_dates(text)
+    party_size = party_count(text) if unit=="party" else None
+    if unit=="party" and party_size is None: unit="unknown"
     airports = list(dict.fromkeys(a.casefold() for a in AIRPORT.findall(text)))
-    full = len(dates)==2 and len(airports)==1 and unit!="unknown" and bool(AI.search(text))
+    full = len(dates)==2 and len(airports)==1 and unit!="unknown" and bool(AI.search(text)) and not re.search(r"\+\s*\d+\s*inn",text,re.I)
     if full:
         start,end=sorted(dates)
         full = date(2026,12,27)<=start and end<=date(2027,1,13) and 13<=(end-start).days+1<=20
     # Stable identity only for sufficiently specified variants; never infer missing dates.
-    key = hashlib.sha256(json.dumps([site,url,name, [d.isoformat() for d in dates],airports,unit,bool(AI.search(text))],ensure_ascii=False).encode()).hexdigest()
-    return {"key":key,"price_grosz":amount,"unit":unit,"complete_fields":bool(full),"name":name,"url":url}
+    key = hashlib.sha256(json.dumps([site,url,name, [d.isoformat() for d in dates],airports,unit,party_size,bool(AI.search(text))],ensure_ascii=False).encode()).hexdigest()
+    return {"key":key,"price_grosz":amount,"unit":unit,"party_size":party_size,"complete_fields":bool(full),"name":name,"url":url}
 
 def compare(previous, current, complete=False):
     """Do not declare disappeared offers when either observation was partial."""
@@ -109,6 +132,21 @@ JS = r"""(selector) => {
   return rows.slice(0,100);
 }"""
 
+
+URL_DIAGNOSTICS = r"""() => {
+ const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+ const body = document.body.innerText || '';
+ const links = [...document.querySelectorAll('a[href*="/wakacje/"]')].filter(visible);
+ return {offer_path_links:links.length,
+ visible_currency_count:(body.match(/\d[\d \u00a0\u202f,.]*\s*(?:zł|PLN)/gi)||[]).length,
+ party_label_count:(body.match(/za\s+2\s+osoby/gi)||[]).length,
+ result_count_label:/znaleźliśmy\s+[\d\s]+\s+ofert/i.test(body),
+ loading_label:/ładowanie|wyszukiwanie ofert|szukamy ofert/i.test(body),
+ visible_busy_elements:[...document.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].filter(visible).length,
+ cookie_dialog:[...document.querySelectorAll('[role="dialog"]')].filter(e=>visible(e)&&/cookie|ciastecz|zgod[ay]/i.test(e.innerText||'')).length
+ };
+}"""
+
 def robots(url):
     p=urlsplit(url)
     try:
@@ -137,7 +175,7 @@ def test_site(browser, site, config):
                 button.first.click(timeout=2000);break
         # Wait for actual cards and stable candidate set, not just a price anywhere.
         old=None; stable=0; rows=[]; explicit_empty=False
-        for _ in range(10):
+        for _ in range(18 if site=="urlop" else 10):
             body=page.locator("body").inner_text(timeout=5000)
             if CHALLENGE.search(body): return {"site":site,"status":"access_challenge"}
             explicit_empty=bool(EMPTY.search(body))
@@ -146,6 +184,9 @@ def test_site(browser, site, config):
             stable=stable+1 if sig==old and rows else 0
             old=sig
             if stable>=2 or explicit_empty: break
+            if site=="urlop" and _ in (4,8):
+                # Normal visible-page scroll only; no hidden endpoints or forced interactions.
+                page.evaluate("window.scrollBy(0, Math.max(300, window.innerHeight * 0.8))")
             page.wait_for_timeout(2000)
         preserved=filters_preserved(url,page.url)
         candidates={}
@@ -154,8 +195,9 @@ def test_site(browser, site, config):
             if x:candidates[x["key"]]=x
         # No raw offer content in public logs. Candidate facts not confirmed as bookable.
         counts=Counter(x["unit"] for x in candidates.values())
+        diag=page.evaluate(URL_DIAGNOSTICS) if site=="urlop" else {}
         return {"site":site,"status":("filters_changed" if not preserved else "explicit_empty_unverified" if explicit_empty and not rows else "partial_candidates" if candidates else "unresolved"),
-                "http":status,"filters_preserved":preserved,"stable":stable>=2,"visible_candidates":len(rows),"unique_price_candidates":len(candidates),"complete_field_candidates":sum(x["complete_fields"] for x in candidates.values()),"price_units":dict(counts),"coverage":"first_page_only","can_compare_full_inventory":False}
+                "http":status,"filters_preserved":preserved,"stable":stable>=2,"visible_candidates":len(rows),"unique_price_candidates":len(candidates),"complete_field_candidates":sum(x["complete_fields"] for x in candidates.values()),"price_units":dict(counts),"coverage":"first_page_only","can_compare_full_inventory":False,"diagnostics":diag}
     except Exception as exc:
         return {"site":site,"status":"browser_error","error_type":type(exc).__name__}
     finally: page.close()
@@ -172,6 +214,12 @@ def self_test():
     assert compare([a],[])["missing_confirmed"] is None
     assert parse_candidate({**row,"text":row["text"]+" 5 000 zł"},"test") is None
     assert not parse_candidate({**row,"text":row["text"].replace("/os.","")},"test")["complete_fields"]
+    sample={"name":"Test Hotel","href":"https://example.test/wakacje/test/offer","text":"29.12 - 12.01.2027 (15 dni / 14 noclegów) wylot z: Katowice wyżywienie: all inclusive od 8 640 zł za 2 osoby"}
+    u=parse_candidate(sample,"urlop")
+    assert u and u["price_grosz"]==864000 and u["party_size"]==2 and u["complete_fields"]
+    assert listed_dates(sample["text"])==[date(2026,12,29),date(2027,1,12)]
+    assert not parse_candidate({**sample,"text":sample["text"].replace("Katowice","Katowice (+ 6 inne)")},"urlop")["complete_fields"]
+    assert not parse_candidate({**sample,"text":sample["text"].replace("za 2 osoby","za wszystkich")},"urlop")["complete_fields"]
     print("SELF_TEST_OK")
 
 if __name__=="__main__":
