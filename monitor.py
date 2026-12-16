@@ -2,7 +2,8 @@
 
 No hidden APIs, login, CAPTCHA handling, checkout, or publication of raw page text.
 Only test pages permitted by robots and applicable terms. Public CI logs contain
-aggregate diagnostics, not names, URLs, dates of birth, or full offer snapshots.
+aggregate diagnostics and a small sample of public offer facts; no raw text,
+private data, session identifiers, or full offer snapshots.
 """
 import hashlib
 import json
@@ -33,7 +34,7 @@ PRICE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d{3,6})(?:[,.
 DATE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})\b")
 AIRPORT = re.compile(r"\b(KTW|KRK|WAW|WMI|RDO|LCJ|RZE|LUZ|Katowice|Kraków|Warszawa(?:[- ](?:Modlin|Radom))?|Łódź|Rzeszów|Lublin|Radom)\b", re.I)
 AI = re.compile(r"\b(?:ultra\s+)?all[ -]inclusive\b", re.I)
-PERSON = re.compile(r"(?:/\s*os\.?|za\s+osobę|od\s+osoby|na\s+osobę|cena\s+za\s+osobę)", re.I)
+PERSON = re.compile(r"(?:/\s*os\.?|za\s+osobę|od\s+osoby|na\s+osobę|cena\s+za\s+osobę|(?:zł|PLN)\s+osoba\b|(?:zł|PLN)\s*/\s*osobę)", re.I)
 TOTAL = re.compile(r"(?:za\s+(?:2|4|dwie|cztery)\s+osob|za\s+wszystkich|cena\s+łączna|całkowita\s+cena)", re.I)
 EMPTY = re.compile(r"nie znaleziono (?:żadnych )?ofert|brak ofert spełniających|brak wyników wyszukiwania", re.I)
 CHALLENGE = re.compile(r"captcha|access denied|verify you are human|potwierdź, że jesteś człowiekiem|403 forbidden", re.I)
@@ -99,7 +100,7 @@ def parse_candidate(row, site):
         full = date(2026,12,27)<=start and end<=date(2027,1,13) and 13<=(end-start).days+1<=20
     # Stable identity only for sufficiently specified variants; never infer missing dates.
     key = hashlib.sha256(json.dumps([site,url,name, [d.isoformat() for d in dates],airports,unit,party_size,bool(AI.search(text))],ensure_ascii=False).encode()).hexdigest()
-    return {"key":key,"price_grosz":amount,"unit":unit,"party_size":party_size,"complete_fields":bool(full),"name":name,"url":url}
+    return {"key":key,"price_grosz":amount,"unit":unit,"party_size":party_size,"complete_fields":bool(full),"name":name,"url":url,"dates":[d.isoformat() for d in dates],"airports":airports,"ai":bool(AI.search(text)),"ambiguous_airport":bool(re.search(r"\+\s*\d+\s*inn",text,re.I))}
 
 def compare(previous, current, complete=False):
     """Do not declare disappeared offers when either observation was partial."""
@@ -126,6 +127,7 @@ JS = r"""(selector) => {
       const head=el.querySelector('h2,h3,h4,[data-testid*="hotel-name" i],[class*="hotel-name" i]');
       const name=(head?.innerText || a.innerText || a.getAttribute('aria-label') || '').trim();
       if (!name || name.length>160 || price.test(name)) continue;
+      if (!head && i < 6 && el.parentElement && (el.parentElement.innerText||"").length < 1200) continue;
       rows.push({href:url.href,name,text:t}); break;
     }
   }
@@ -146,6 +148,31 @@ URL_DIAGNOSTICS = r"""() => {
  cookie_dialog:[...document.querySelectorAll('[role="dialog"]')].filter(e=>visible(e)&&/cookie|ciastecz|zgod[ay]/i.test(e.innerText||'')).length
  };
 }"""
+
+
+def public_sample(candidates, site, stable, preserved):
+    # Minimal public factual sample for this personal search. Drop all query
+    # strings, fragments, and any paths with potential personal/session data.
+    # This is a listing link, NOT a verified booking link.
+    if not (stable and preserved): return []
+    host=urlsplit(SITES[site][0]).netloc
+    output=[]
+    seen=set()
+    for x in sorted(candidates.values(), key=lambda x:(not x["complete_fields"],x["price_grosz"])):
+        p=urlsplit(x["url"])
+        if p.scheme!="https" or p.netloc!=host or p.username or p.password: continue
+        if not re.fullmatch(r"/[A-Za-z0-9._~%/-]{1,250}",p.path): continue
+        if re.search(r"(?:session|token|login|account|checkout|reservation|rezerwacja|%40|[0-9]{12,})",p.path,re.I): continue
+        if not re.fullmatch(r"[\w .&'’(),+\-–]{3,110}",x["name"]): continue
+        if re.search(r"\b(?:zaloguj|więcej|sprawdź|rezerwuj|zobacz|wybierz|szczegóły)\b|\b\d{9,}\b",x["name"],re.I): continue
+        if x["unit"]=="unknown": continue
+        link=p.scheme+"://"+p.netloc+p.path
+        k=(x["name"].casefold(),link,tuple(x["dates"]),tuple(x["airports"]),x["price_grosz"],x["unit"])
+        if k in seen: continue
+        seen.add(k)
+        output.append({"name":x["name"],"listing_url":link,"price_grosz":x["price_grosz"],"unit":x["unit"],"party_size":x["party_size"],"dates":x["dates"],"airports":x["airports"],"ai":x["ai"],"ambiguous_airport":x["ambiguous_airport"],"basic_fields_match":x["complete_fields"],"booking_verified":False})
+        if len(output)>=10: break
+    return output
 
 def robots(url):
     p=urlsplit(url)
@@ -197,7 +224,7 @@ def test_site(browser, site, config):
         counts=Counter(x["unit"] for x in candidates.values())
         diag=page.evaluate(URL_DIAGNOSTICS) if site=="urlop" else {}
         return {"site":site,"status":("filters_changed" if not preserved else "explicit_empty_unverified" if explicit_empty and not rows else "partial_candidates" if candidates else "unresolved"),
-                "http":status,"filters_preserved":preserved,"stable":stable>=2,"visible_candidates":len(rows),"unique_price_candidates":len(candidates),"complete_field_candidates":sum(x["complete_fields"] for x in candidates.values()),"price_units":dict(counts),"coverage":"first_page_only","can_compare_full_inventory":False,"diagnostics":diag}
+                "http":status,"filters_preserved":preserved,"stable":stable>=2,"visible_candidates":len(rows),"unique_price_candidates":len(candidates),"complete_field_candidates":sum(x["complete_fields"] for x in candidates.values()),"price_units":dict(counts),"coverage":"first_page_only","can_compare_full_inventory":False,"diagnostics":diag,"public_sample":public_sample(candidates,site,stable>=2,preserved)}
     except Exception as exc:
         return {"site":site,"status":"browser_error","error_type":type(exc).__name__}
     finally: page.close()
@@ -220,6 +247,7 @@ def self_test():
     assert listed_dates(sample["text"])==[date(2026,12,29),date(2027,1,12)]
     assert not parse_candidate({**sample,"text":sample["text"].replace("Katowice","Katowice (+ 6 inne)")},"urlop")["complete_fields"]
     assert not parse_candidate({**sample,"text":sample["text"].replace("za 2 osoby","za wszystkich")},"urlop")["complete_fields"]
+    assert parse_candidate({**row,"text":row["text"].replace("zł/os.","zł osoba")},"tui")["unit"]=="person"
     print("SELF_TEST_OK")
 
 if __name__=="__main__":
